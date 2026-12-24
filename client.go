@@ -150,7 +150,6 @@ func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Lock()
 	c.root = root
 	c.dmg, _ = root.(damageRenderer)
-	c.stale = false // the seed frame of a new root is already a whole one
 	c.mu.Unlock()
 	c.frame()
 	<-c.done
@@ -193,11 +192,12 @@ func (c *Client) ColorScheme() ColorScheme { return ColorScheme(c.scheme.Load())
 // current at registration is not replayed: read it with ColorScheme.
 //
 // fn runs on the goroutine that reads the host, which also delivers input, with
-// no lock held: it may call any Client method, SetTheme included, and may change
-// the widget tree as an event handler would. It can run before [Client.Run], and
-// must not block, since no host message is read until it returns. A tree that is
-// also touched from other goroutines needs the application's own locking. The
-// whole surface is repainted after fn returns.
+// no lock held. It may read ColorScheme and call [Client.SetTheme],
+// [Client.Repaint] and [Client.Close]. It must not touch the widget tree: unlike
+// an event handler it does not hold the Client's lock, and the animation loop may
+// be ticking the tree at the same moment. It can run before [Client.Run], and
+// must not block, since no host message is read until it returns. The whole
+// surface is repainted after fn returns.
 func (c *Client) OnColorSchemeChange(fn func(ColorScheme)) {
 	c.mu.Lock()
 	c.onScheme = fn

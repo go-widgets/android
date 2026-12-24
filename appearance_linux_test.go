@@ -9,6 +9,7 @@ package android
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/go-widgets/toolkit"
 	"github.com/go-widgets/toolkit/scene"
@@ -162,6 +163,73 @@ func TestClientRepaintsAfterAChangeWhilePaused(t *testing.T) {
 		t.Fatalf("sending: %v", err)
 	}
 	whole(t, host, 100, 100)
+}
+
+// A theme set before Run must be in the seed frame, margins included, even for
+// an incremental root.
+func TestClientSeedFrameShowsTheThemeInTheMargins(t *testing.T) {
+	host, c := dialConfigured(t, 100, 100)
+	if err := WriteMessage(host.conn, MsgInsets, EncodeInsets(Insets{Top: 10})); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	// The a11y answer proves the pump is past the insets.
+	if err := WriteMessage(host.conn, MsgA11yRequest, nil); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	if typ, _ := host.next(); typ != MsgA11yTree {
+		t.Fatalf("message %#x, want MsgA11yTree", typ)
+	}
+	c.SetTheme(toolkit.DefaultLight())
+	go func() { _ = c.Run(scene.NewHostRoot(toolkit.NewVBox())) }()
+	whole(t, host, 100, 100)
+	light := toolkit.DefaultLight().Background
+	if got := firstPixel(c); got[1] != light.G {
+		t.Fatalf("margin pixel = %v, want the light background %v", got, light)
+	}
+}
+
+// What the callback is allowed to do, while the animation loop ticks and paints.
+// It is meant for -race.
+func TestClientSchemeCallbackWhileAnimating(t *testing.T) {
+	host, c := dialConfigured(t, 100, 100)
+	spinner := toolkit.NewSpinner()
+	spinner.Active().Set(true)
+	seen := make(chan struct{}, 1)
+	const changes = 20
+	n := 0
+	c.OnColorSchemeChange(func(ColorScheme) {
+		if n++; n == changes {
+			c.Close()
+		} else {
+			c.SetTheme(toolkit.DefaultLight())
+			c.Repaint()
+		}
+		seen <- struct{}{}
+	})
+	go func() { _ = c.Run(spinner) }()
+	host.next() // seed frame
+	go func() {
+		for {
+			if _, _, err := ReadMessage(host.br); err != nil {
+				return
+			}
+		}
+	}()
+	// An event is what starts the animation loop.
+	if err := WriteMessage(host.conn, MsgTouch, EncodeTouch(Touch{Action: TouchDown})); err != nil {
+		t.Fatalf("sending a touch: %v", err)
+	}
+	for i := range changes {
+		// Longer than a frame interval, so ticks fall between the changes.
+		time.Sleep(2 * frameInterval)
+		sendScheme(t, host, byte(1+i%2))
+		select {
+		case <-seen:
+		case <-time.After(testDeadline):
+			t.Fatalf("change %d never reached the callback", i)
+		}
+	}
+	waitDone(t, c)
 }
 
 func TestClientRejectsAnEmptyColorScheme(t *testing.T) {

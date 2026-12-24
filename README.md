@@ -128,13 +128,15 @@ apply := func(s android.ColorScheme) {
 		c.SetTheme(toolkit.DefaultLight())
 	}
 }
-apply(c.ColorScheme()) // the value at start is not replayed
-c.OnColorSchemeChange(apply)
+c.OnColorSchemeChange(apply) // register first, so that no change is missed
+apply(c.ColorScheme())       // the value at registration is not replayed
 ```
 
 The callback runs on the goroutine that reads the host and delivers input, with
-no lock held. It may run before `Run` and must not block. `SetTheme` must not be
-called from a widget's `Draw` or `OnEvent`, which run with the client locked.
+no lock held. It may call `SetTheme`, `Repaint` and `Close`, but must not touch
+the widget tree, which the animation loop may be ticking. It may run before `Run`
+and must not block. `SetTheme` must not be called from a widget's `Draw` or
+`OnEvent`, which run with the client locked.
 
 The manifest lists `uiMode` in `configChanges`: without it Android recreates
 the Activity on a switch, which ends the Go process and loses the widget tree.
