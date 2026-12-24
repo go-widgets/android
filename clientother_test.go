@@ -33,6 +33,9 @@ func TestUnsupportedSurface(t *testing.T) {
 	if c.String() == "" {
 		t.Fatal("String should still name the absent surface")
 	}
+	if got := c.ColorScheme(); got != ColorSchemeUnknown {
+		t.Fatalf("ColorScheme = %v, want unknown", got)
+	}
 	c.Repaint()
 	c.SetTitle("ignored")
 	c.SetSoftKeyboard(true)

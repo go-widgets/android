@@ -9,7 +9,8 @@
 
   configChanges keeps the Activity alive across a rotation, so the Go process
   survives it and simply receives a new geometry, instead of being killed and
-  respawned.
+  respawned. uiMode is there for the same reason: it covers a switch between
+  light and dark, which onConfigurationChanged forwards to the application.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="org.gowidgets.androidhost">
@@ -52,7 +53,7 @@
         <activity android:name="org.gowidgets.androidhost.GwHostActivity"
                   android:exported="true"
                   android:theme="@android:style/Theme.Material.NoActionBar"
-                  android:configChanges="orientation|screenSize|keyboardHidden|density">
+                  android:configChanges="orientation|screenSize|keyboardHidden|density|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

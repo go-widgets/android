@@ -66,6 +66,12 @@ const (
 	// MsgTouch. This is the pointing device a Chromebook, a DeX desktop or a
 	// tablet with a mouse has.
 	MsgScroll uint8 = 0x0b
+	// MsgColorScheme carries the system's light/dark setting, one byte holding a
+	// [ColorScheme]. The host sends it before the opening MsgConfig, so it is
+	// known by the time Dial returns, and again when the setting may have
+	// changed. A host older than this message never sends it, and a client older
+	// than it ignores it as it does any unknown type.
+	MsgColorScheme uint8 = 0x0c
 	// MsgInsets carries the area of the surface the system is drawing over.
 	// It is its own message rather than a Config field because insets change
 	// on their own schedule: the soft keyboard opening does not resize the
@@ -107,6 +113,43 @@ const (
 	LifecyclePause  uint8 = 0
 	LifecycleResume uint8 = 1
 )
+
+// ColorScheme is the system's light/dark setting as the host read it.
+type ColorScheme uint8
+
+// Color schemes, as they cross the wire.
+const (
+	// ColorSchemeUnknown means there is no answer: the host never sent one, or
+	// Android reported the night mode as undefined. It is the zero value and it
+	// does not mean light.
+	ColorSchemeUnknown ColorScheme = 0
+	ColorSchemeLight   ColorScheme = 1
+	ColorSchemeDark    ColorScheme = 2
+)
+
+// String names the scheme.
+func (s ColorScheme) String() string {
+	switch s {
+	case ColorSchemeLight:
+		return "light"
+	case ColorSchemeDark:
+		return "dark"
+	}
+	return "unknown"
+}
+
+// DecodeColorScheme parses a MsgColorScheme body. A value this version does not
+// define is ColorSchemeUnknown rather than an error, and bytes after the first
+// are ignored, so a later host can say more without ending the session.
+func DecodeColorScheme(b []byte) (ColorScheme, error) {
+	if len(b) < 1 {
+		return ColorSchemeUnknown, ErrShortPayload
+	}
+	if s := ColorScheme(b[0]); s == ColorSchemeLight || s == ColorSchemeDark {
+		return s, nil
+	}
+	return ColorSchemeUnknown, nil
+}
 
 // MaxPayload bounds one decoded message body. The largest message a host
 // legitimately sends is a Config carrying a filesystem path, so a frame beyond

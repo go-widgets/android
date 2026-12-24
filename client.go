@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -69,6 +70,10 @@ type Client struct {
 	now      func() time.Time
 	after    func(time.Duration) <-chan time.Time
 	fullBled bool // lay the root out edge to edge, ignoring the insets
+	// scheme is the last ColorScheme the host announced. It is atomic, not under
+	// mu, so an application may read it every frame, including from Draw, which
+	// runs with mu held.
+	scheme atomic.Uint32
 
 	root       toolkit.Widget
 	dmg        damageRenderer
@@ -171,6 +176,11 @@ func (c *Client) Insets() Insets {
 	return c.insets
 }
 
+// ColorScheme returns the system's light/dark setting as the host last
+// announced it, or [ColorSchemeUnknown] if it never did. It is safe from any
+// goroutine, takes no lock and allocates nothing. A change repaints.
+func (c *Client) ColorScheme() ColorScheme { return ColorScheme(c.scheme.Load()) }
+
 // SetFullBleed lays the widget tree out over the WHOLE surface, insets and
 // all. It is for a root that means to reach under the system bars — a photo, a
 // map, a video — and is then responsible for keeping anything readable out of
@@ -259,6 +269,15 @@ func (c *Client) dispatch(typ uint8, body []byte) bool {
 		c.insets = ins
 		c.mu.Unlock()
 		if changed {
+			c.frame()
+		}
+	case MsgColorScheme:
+		s, err := DecodeColorScheme(body)
+		if err != nil {
+			c.shutdown(err, false)
+			return false
+		}
+		if ColorScheme(c.scheme.Swap(uint32(s))) != s {
 			c.frame()
 		}
 	case MsgScroll:

@@ -34,6 +34,9 @@ func (c *Client) Density() int { return 0 }
 // Insets reports nothing covering a surface that does not exist.
 func (c *Client) Insets() Insets { return Insets{} }
 
+// ColorScheme has no host to ask, so the answer is unknown.
+func (c *Client) ColorScheme() ColorScheme { return ColorSchemeUnknown }
+
 // SetFullBleed has no surface to bleed over.
 func (c *Client) SetFullBleed(bool) {}
 
