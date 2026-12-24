@@ -36,6 +36,8 @@ func TestUnsupportedSurface(t *testing.T) {
 	if got := c.ColorScheme(); got != ColorSchemeUnknown {
 		t.Fatalf("ColorScheme = %v, want unknown", got)
 	}
+	c.OnColorSchemeChange(func(ColorScheme) { t.Fatal("no host can change the scheme") })
+	c.SetTheme(nil)
 	c.Repaint()
 	c.SetTitle("ignored")
 	c.SetSoftKeyboard(true)

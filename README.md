@@ -113,9 +113,28 @@ default:                       // android.ColorSchemeUnknown: no answer, not "li
 
 The host sends the setting before the surface geometry, so it is known when
 `Dial` returns, ahead of the first frame, and sends it again when it changes.
-A change repaints. `ColorScheme` is a lock-free read, cheap enough to call on
-every frame and safe from any goroutine. Picking a theme is the application's
-job.
+A change repaints the whole surface, including for incremental
+(`DamageRenderer`) roots. `ColorScheme` is a lock-free read, cheap enough to
+call on every frame and safe from any goroutine.
+
+Picking a theme is the application's job. `Dial` takes one before the scheme is
+known, and the background and margins keep it until `SetTheme` replaces it:
+
+```go
+apply := func(s android.ColorScheme) {
+	if s == android.ColorSchemeDark {
+		c.SetTheme(toolkit.DefaultDark())
+	} else if s == android.ColorSchemeLight {
+		c.SetTheme(toolkit.DefaultLight())
+	}
+}
+apply(c.ColorScheme()) // the value at start is not replayed
+c.OnColorSchemeChange(apply)
+```
+
+The callback runs on the goroutine that reads the host and delivers input, with
+no lock held. It may run before `Run` and must not block. `SetTheme` must not be
+called from a widget's `Draw` or `OnEvent`, which run with the client locked.
 
 The manifest lists `uiMode` in `configChanges`: without it Android recreates
 the Activity on a switch, which ends the Go process and loses the widget tree.

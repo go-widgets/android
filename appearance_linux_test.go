@@ -7,9 +7,11 @@
 package android
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/go-widgets/toolkit"
+	"github.com/go-widgets/toolkit/scene"
 )
 
 // sendScheme writes one MsgColorScheme from the fake host.
@@ -48,7 +50,9 @@ func TestClientFollowsTheColorScheme(t *testing.T) {
 	if got := c.ColorScheme(); got != ColorSchemeUnknown {
 		t.Fatalf("under a host that sends none = %v, want unknown", got)
 	}
-	go func() { _ = c.Run(toolkit.NewVBox()) }()
+	// An incremental root, which posts nothing when nothing changed, so a second
+	// seed frame (Dial returning before the pump has painted) cannot get in.
+	go func() { _ = c.Run(scene.NewHostRoot(toolkit.NewVBox())) }()
 	host.next() // seed frame
 
 	// Each change posts exactly one frame. A repeat posts none, which the next
@@ -70,6 +74,94 @@ func TestClientFollowsTheColorScheme(t *testing.T) {
 			t.Fatalf("after a repeated %v: message %#x, want MsgA11yTree", want, typ)
 		}
 	}
+}
+
+// whole is the damage a full repaint of a w x h surface posts.
+func whole(t *testing.T, host *fakeHost, w, h int) {
+	t.Helper()
+	typ, body := host.next()
+	if typ != MsgFrame {
+		t.Fatalf("message %#x, want MsgFrame", typ)
+	}
+	if want := EncodeFrame(Rect{W: w, H: h}); !bytes.Equal(body, want) {
+		t.Fatalf("damage = %v, want the whole surface %v", body, want)
+	}
+}
+
+func firstPixel(c *Client) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.buf[:4])
+}
+
+// An incremental root has nothing dirty when the scheme changes, so without a
+// forced repaint no frame would be posted at all.
+func TestClientRepaintsAnIncrementalRootOnASchemeChange(t *testing.T) {
+	host, c := dialConfigured(t, 100, 100)
+	go func() { _ = c.Run(scene.NewHostRoot(toolkit.NewVBox())) }()
+	whole(t, host, 100, 100) // seed
+
+	sendScheme(t, host, byte(ColorSchemeDark))
+	whole(t, host, 100, 100)
+}
+
+// The callback may swap the theme, and the surface, margins included, follows.
+func TestClientSchemeCallbackCanChangeTheTheme(t *testing.T) {
+	host, c := dialConfigured(t, 100, 100)
+	seen := make(chan ColorScheme, 4)
+	c.OnColorSchemeChange(func(s ColorScheme) {
+		if got := c.ColorScheme(); got != s {
+			t.Errorf("ColorScheme inside the callback = %v, want %v", got, s)
+		}
+		c.SetTheme(toolkit.DefaultLight())
+		seen <- s
+	})
+	go func() { _ = c.Run(scene.NewHostRoot(toolkit.NewVBox())) }()
+	whole(t, host, 100, 100)
+	if err := WriteMessage(host.conn, MsgInsets, EncodeInsets(Insets{Top: 10})); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	host.next() // the insets frame
+
+	sendScheme(t, host, byte(ColorSchemeLight))
+	whole(t, host, 100, 100) // SetTheme's
+	whole(t, host, 100, 100) // the change's own, after the callback
+	if got := <-seen; got != ColorSchemeLight {
+		t.Fatalf("callback saw %v, want light", got)
+	}
+	light := toolkit.DefaultLight().Background
+	// The corner is in the top margin.
+	if got := firstPixel(c); got[1] != light.G {
+		t.Fatalf("margin pixel = %v, want the light background %v", got, light)
+	}
+
+	// nil removes the callback, and SetTheme(nil) goes back to the default.
+	c.OnColorSchemeChange(nil)
+	sendScheme(t, host, byte(ColorSchemeDark))
+	whole(t, host, 100, 100)
+	c.SetTheme(nil)
+	whole(t, host, 100, 100)
+	if dark := toolkit.DefaultDark().Background; firstPixel(c)[1] != dark.G {
+		t.Fatalf("margin pixel = %v, want the dark background %v", firstPixel(c), dark)
+	}
+	if len(seen) != 0 {
+		t.Fatal("a removed callback was called")
+	}
+}
+
+// A change that arrives while the Activity is paused is painted whole on resume.
+func TestClientRepaintsAfterAChangeWhilePaused(t *testing.T) {
+	host, c := dialConfigured(t, 100, 100)
+	go func() { _ = c.Run(scene.NewHostRoot(toolkit.NewVBox())) }()
+	whole(t, host, 100, 100)
+	if err := WriteMessage(host.conn, MsgLifecycle, []byte{LifecyclePause}); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	sendScheme(t, host, byte(ColorSchemeDark))
+	if err := WriteMessage(host.conn, MsgLifecycle, []byte{LifecycleResume}); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	whole(t, host, 100, 100)
 }
 
 func TestClientRejectsAnEmptyColorScheme(t *testing.T) {

@@ -73,7 +73,12 @@ type Client struct {
 	// scheme is the last ColorScheme the host announced. It is atomic, not under
 	// mu, so an application may read it every frame, including from Draw, which
 	// runs with mu held.
-	scheme atomic.Uint32
+	scheme   atomic.Uint32
+	onScheme func(ColorScheme) // told of each change, without mu held
+	// stale makes the next paint a whole one, even for an incremental root:
+	// what changed (the theme, or what the app derives from the scheme) is not
+	// something such a root knows to damage.
+	stale bool
 
 	root       toolkit.Widget
 	dmg        damageRenderer
@@ -145,6 +150,7 @@ func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Lock()
 	c.root = root
 	c.dmg, _ = root.(damageRenderer)
+	c.stale = false // the seed frame of a new root is already a whole one
 	c.mu.Unlock()
 	c.frame()
 	<-c.done
@@ -178,8 +184,40 @@ func (c *Client) Insets() Insets {
 
 // ColorScheme returns the system's light/dark setting as the host last
 // announced it, or [ColorSchemeUnknown] if it never did. It is safe from any
-// goroutine, takes no lock and allocates nothing. A change repaints.
+// goroutine, takes no lock and allocates nothing. A change repaints the whole
+// surface, incremental (DamageRenderer) roots included.
 func (c *Client) ColorScheme() ColorScheme { return ColorScheme(c.scheme.Load()) }
+
+// OnColorSchemeChange registers fn to be told of each later change of
+// [Client.ColorScheme], replacing any earlier one; nil removes it. The value
+// current at registration is not replayed: read it with ColorScheme.
+//
+// fn runs on the goroutine that reads the host, which also delivers input, with
+// no lock held: it may call any Client method, SetTheme included, and may change
+// the widget tree as an event handler would. It can run before [Client.Run], and
+// must not block, since no host message is read until it returns. A tree that is
+// also touched from other goroutines needs the application's own locking. The
+// whole surface is repainted after fn returns.
+func (c *Client) OnColorSchemeChange(fn func(ColorScheme)) {
+	c.mu.Lock()
+	c.onScheme = fn
+	c.mu.Unlock()
+}
+
+// SetTheme replaces the theme given to [Dial] (nil means the default) and
+// repaints the whole surface, margins included. Like [Client.Repaint] it must
+// not be called from inside the tree's Draw or OnEvent, which run with the
+// Client's lock held.
+func (c *Client) SetTheme(theme *toolkit.Theme) {
+	if theme == nil {
+		theme = toolkit.DefaultDark()
+	}
+	c.mu.Lock()
+	c.theme = theme
+	c.stale = true
+	c.mu.Unlock()
+	c.frame()
+}
 
 // SetFullBleed lays the widget tree out over the WHOLE surface, insets and
 // all. It is for a root that means to reach under the system bars — a photo, a
@@ -278,7 +316,7 @@ func (c *Client) dispatch(typ uint8, body []byte) bool {
 			return false
 		}
 		if ColorScheme(c.scheme.Swap(uint32(s))) != s {
-			c.frame()
+			c.schemeChanged(s)
 		}
 	case MsgScroll:
 		s, err := DecodeScroll(body)
@@ -319,6 +357,22 @@ func (c *Client) dispatch(typ uint8, body []byte) bool {
 		return false
 	}
 	return true
+}
+
+// schemeChanged tells the application, then repaints. stale is set after the
+// callback, so that a paint from another goroutine while it runs cannot use up
+// the whole repaint its changes need.
+func (c *Client) schemeChanged(s ColorScheme) {
+	c.mu.Lock()
+	fn := c.onScheme
+	c.mu.Unlock()
+	if fn != nil {
+		fn(s)
+	}
+	c.mu.Lock()
+	c.stale = true
+	c.mu.Unlock()
+	c.frame()
 }
 
 // pointerState folds one sample into the client's contact bookkeeping and
@@ -550,7 +604,9 @@ func (c *Client) frame() {
 		area = toolkit.Rect{X: a.X, Y: a.Y, W: a.W, H: a.H}
 	}
 	var rects []toolkit.Rect
-	if c.dmg != nil {
+	whole := c.dmg == nil || c.stale
+	c.stale = false
+	if !whole {
 		c.root.SetBounds(area)
 		rects = c.dmg.RenderDamaged(p, c.theme)
 	} else {

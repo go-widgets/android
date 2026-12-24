@@ -55,8 +55,33 @@ func FuzzDecodeColorScheme(f *testing.F) {
 	})
 }
 
+// javaBody returns what lies between the braces of the first block opened after
+// head, or "" if there is none.
+func javaBody(src, head string) string {
+	i := strings.Index(src, head)
+	if i < 0 {
+		return ""
+	}
+	depth, start := 0, 0
+	for j := i + len(head); j < len(src); j++ {
+		switch src[j] {
+		case '{':
+			if depth == 0 {
+				start = j + 1
+			}
+			depth++
+		case '}':
+			if depth--; depth == 0 {
+				return src[start:j]
+			}
+		}
+	}
+	return ""
+}
+
 // The Java half has no test runner here, so what it must agree with Go on is
-// read from its source and the manifest.
+// read from its source and the manifest. This checks how the source is written,
+// not what it does: only a device or an emulator can check that.
 func TestHostSourcesAgreeOnTheColorScheme(t *testing.T) {
 	if runtime.GOOS == "android" {
 		t.Skip("the host sources are not pushed to the device with the test binary")
@@ -68,7 +93,11 @@ func TestHostSourcesAgreeOnTheColorScheme(t *testing.T) {
 		}
 		return string(b)
 	}
-	java := read("host/java/org/gowidgets/androidhost/GwHostActivity.java")
+	// Comments go, so that a commented-out line does not count, and white space
+	// is collapsed, so that reformatting does not matter.
+	source := read("host/java/org/gowidgets/androidhost/GwHostActivity.java")
+	source = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*`).ReplaceAllString(source, "")
+	java := strings.Join(strings.Fields(source), " ")
 	for _, want := range []string{
 		fmt.Sprintf("MSG_COLOR_SCHEME = 0x%02x;", MsgColorScheme),
 		fmt.Sprintf("SCHEME_UNKNOWN = %d, SCHEME_LIGHT = %d, SCHEME_DARK = %d;",
@@ -79,9 +108,27 @@ func TestHostSourcesAgreeOnTheColorScheme(t *testing.T) {
 			t.Errorf("GwHostActivity.java lacks %q", want)
 		}
 	}
-	// The scheme has to leave before the first geometry: Dial returns on that.
-	if !regexp.MustCompile(`sendColorScheme\(\);\s*}\s*sendConfig\(\);`).MatchString(java) {
-		t.Error("accept() no longer sends the color scheme ahead of the geometry")
+	// The scheme has to leave before the first geometry, since Dial returns on
+	// that, and under the lock, or surfaceChanged could send one in between.
+	if !strings.Contains(java, "synchronized (sendLock) { "+
+		"out = new DataOutputStream(peer.getOutputStream()); sendColorScheme(); } sendConfig();") {
+		t.Error("accept() no longer sends the color scheme ahead of any geometry")
+	}
+	const mapping = "int scheme = night == Configuration.UI_MODE_NIGHT_YES ? SCHEME_DARK " +
+		": night == Configuration.UI_MODE_NIGHT_NO ? SCHEME_LIGHT : SCHEME_UNKNOWN; "
+	send := javaBody(java, "private void sendColorScheme()")
+	for _, want := range []string{
+		"& Configuration.UI_MODE_NIGHT_MASK; " + mapping,
+		"send(MSG_COLOR_SCHEME, new byte[] {(byte) scheme});",
+	} {
+		if !strings.Contains(send, want) {
+			t.Errorf("sendColorScheme lacks %q", want)
+		}
+	}
+	for _, method := range []string{"void onConfigurationChanged(", "void onResume()"} {
+		if !strings.Contains(javaBody(java, method), "sendColorScheme();") {
+			t.Errorf("%s no longer sends the color scheme", method)
+		}
 	}
 	changes := regexp.MustCompile(`android:configChanges="([^"]*)"`).
 		FindStringSubmatch(read("host/AndroidManifest.xml"))

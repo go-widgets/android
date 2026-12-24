@@ -37,6 +37,12 @@ func (c *Client) Insets() Insets { return Insets{} }
 // ColorScheme has no host to ask, so the answer is unknown.
 func (c *Client) ColorScheme() ColorScheme { return ColorSchemeUnknown }
 
+// OnColorSchemeChange has no host to hear from, so fn is never called.
+func (c *Client) OnColorSchemeChange(func(ColorScheme)) {}
+
+// SetTheme has nothing to repaint.
+func (c *Client) SetTheme(*toolkit.Theme) {}
+
 // SetFullBleed has no surface to bleed over.
 func (c *Client) SetFullBleed(bool) {}
 
