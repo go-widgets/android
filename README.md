@@ -101,6 +101,55 @@ return c.Run(myWidgetTree()) // blocks until the Activity goes away
 and X11, Wayland, Cocoa, Win32 or wasmbox without changing a line above the
 window.
 
+### Light and dark mode
+
+```go
+switch c.ColorScheme() {
+case android.ColorSchemeDark:  // the system is in dark mode
+case android.ColorSchemeLight: // the system is in light mode
+default:                       // android.ColorSchemeUnknown: no answer, not "light"
+}
+```
+
+The host sends the setting before the surface geometry, so it is known when
+`Dial` returns, ahead of the first frame, and sends it again when it changes.
+A change repaints the whole surface, including for incremental
+(`DamageRenderer`) roots. `ColorScheme` is a lock-free read, cheap enough to
+call on every frame and safe from any goroutine.
+
+Picking a theme is the application's job. `Dial` takes one before the scheme is
+known, and the background and margins keep it until `SetTheme` replaces it:
+
+```go
+apply := func(s android.ColorScheme) {
+	if s == android.ColorSchemeDark {
+		c.SetTheme(toolkit.DefaultDark())
+	} else if s == android.ColorSchemeLight {
+		c.SetTheme(toolkit.DefaultLight())
+	}
+}
+c.OnColorSchemeChange(apply) // register first, so that no change is missed
+apply(c.ColorScheme())       // the value at registration is not replayed
+```
+
+The callback runs on the goroutine that reads the host and delivers input, with
+no lock held. It may call `SetTheme`, `Repaint` and `Close`, but must not touch
+the widget tree, which the animation loop may be ticking. It may run before `Run`
+and must not block. `SetTheme` must not be called from a widget's `Draw` or
+`OnEvent`, which run with the client locked.
+
+The manifest lists `uiMode` in `configChanges`: without it Android recreates
+the Activity on a switch, which ends the Go process and loses the widget tree.
+
+The value is unknown when the host is older than this message or Android reports
+the night mode as undefined. A client older than the message ignores it.
+
+The accent colour is not forwarded. The system bars are not restyled either:
+the manifest's theme is dark, so their icons are expected to stay light, which
+would be hard to see over a light background drawn under them.
+
+The Java half of this has been compiled but not run on a device or an emulator.
+
 ### Accessibility
 
 The application paints pixels, so without help a screen reader sees the

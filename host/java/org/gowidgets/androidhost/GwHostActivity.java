@@ -6,6 +6,7 @@ package org.gowidgets.androidhost;
 
 import android.app.Activity;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
@@ -99,6 +100,7 @@ public final class GwHostActivity extends Activity implements SurfaceHolder.Call
     private static final int MSG_TEXT = 0x09;
     private static final int MSG_TEXT_DELETE = 0x0a;
     private static final int MSG_SCROLL = 0x0b;
+    private static final int MSG_COLOR_SCHEME = 0x0c;
     private static final int MSG_READY = 0x81;
     private static final int MSG_FRAME = 0x82;
     private static final int MSG_TITLE = 0x83;
@@ -109,6 +111,7 @@ public final class GwHostActivity extends Activity implements SurfaceHolder.Call
     private static final int TOUCH_DOWN = 0, TOUCH_UP = 1, TOUCH_MOVE = 2;
     private static final int KEY_DOWN = 0, KEY_UP = 1;
     private static final int LIFECYCLE_PAUSE = 0, LIFECYCLE_RESUME = 1;
+    private static final int SCHEME_UNKNOWN = 0, SCHEME_LIGHT = 1, SCHEME_DARK = 2;
 
     private SurfaceView view;
     private LocalServerSocket server;
@@ -321,7 +324,14 @@ public final class GwHostActivity extends Activity implements SurfaceHolder.Call
     private void accept() {
         try {
             peer = server.accept();
-            out = new DataOutputStream(peer.getOutputStream());
+            // The color scheme goes first, ahead of the geometry the
+            // application waits for, so its first frame can already use it.
+            // surfaceChanged may send a geometry from the UI thread as soon
+            // as out is set, hence the lock around both.
+            synchronized (sendLock) {
+                out = new DataOutputStream(peer.getOutputStream());
+                sendColorScheme();
+            }
             sendConfig();
             sendInsets();
             pump(new DataInputStream(peer.getInputStream()));
@@ -330,6 +340,35 @@ public final class GwHostActivity extends Activity implements SurfaceHolder.Call
         } finally {
             runOnUiThread(this::finish);
         }
+    }
+
+    /**
+     * Tells the application whether the system is in light or dark mode.
+     *
+     * <p>The mode is read under sendLock so that two senders cannot put an
+     * older reading on the wire after a newer one.
+     */
+    private void sendColorScheme() {
+        synchronized (sendLock) {
+            int night = getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK;
+            int scheme = night == Configuration.UI_MODE_NIGHT_YES ? SCHEME_DARK
+                    : night == Configuration.UI_MODE_NIGHT_NO ? SCHEME_LIGHT
+                    : SCHEME_UNKNOWN;
+            Log.i(TAG, "color scheme " + scheme);
+            send(MSG_COLOR_SCHEME, new byte[] {(byte) scheme});
+        }
+    }
+
+    /**
+     * Called instead of a recreation for the changes the manifest lists in
+     * configChanges. uiMode is one: recreating the Activity would end the Go
+     * process, and its whole widget tree with it.
+     */
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        sendColorScheme();
     }
 
     /** Reads framed application messages forever. */
@@ -775,6 +814,8 @@ public final class GwHostActivity extends Activity implements SurfaceHolder.Call
     @Override
     protected void onResume() {
         super.onResume();
+        // Also here, in case the setting moved while the Activity was away.
+        sendColorScheme();
         send(MSG_LIFECYCLE, new byte[] {(byte) LIFECYCLE_RESUME});
     }
 
