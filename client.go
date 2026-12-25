@@ -90,6 +90,10 @@ type Client struct {
 	// what changed (the theme, or what the app derives from the scheme) is not
 	// something such a root knows to damage.
 	stale bool
+	// released is set once the session's framebuffer has been let go of: a
+	// Config still in flight must map no other, which nothing would unmap. done
+	// cannot tell, being closed only after the unmap.
+	released bool
 
 	root       toolkit.Widget
 	dmg        damageRenderer
@@ -161,7 +165,10 @@ func Dial(title string, theme *toolkit.Theme) (*Client, error) {
 // the Android analogue of the X11 and Wayland event loops.
 //
 // When it returns, the framebuffer is unmapped and no widget code is running or
-// will run again.
+// will run again. Run waits for it, so a Draw, OnEvent or Tick that waits for
+// Run to return deadlocks. A [Client.OnColorSchemeChange] callback is not widget
+// code: when another goroutine calls Close, it can still be running as Run
+// returns.
 func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Lock()
 	c.root = root
@@ -229,7 +236,9 @@ func (c *Client) ColorScheme() ColorScheme { return ColorScheme(c.scheme.Load())
 // an event handler it does not hold the Client's lock, and the animation loop may
 // be ticking the tree at the same moment. It can run before [Client.Run], and
 // must not block, since no host message is read until it returns. The whole
-// surface is repainted after fn returns.
+// surface is repainted after fn returns. [Client.Run] does not wait for fn: when
+// another goroutine calls [Client.Close], Run can return while fn is still
+// running, so fn must not rely on what the application releases after Run.
 func (c *Client) OnColorSchemeChange(fn func(ColorScheme)) {
 	c.smu.Lock()
 	c.onScheme = fn
@@ -572,6 +581,10 @@ func (c *Client) reconfigure(cfg Config) error {
 		return fmt.Errorf("android: host announced a %dx%d surface", cfg.W, cfg.H)
 	}
 	c.mu.Lock()
+	if c.released {
+		c.mu.Unlock()
+		return nil
+	}
 	if err := c.remapLocked(cfg); err != nil {
 		c.mu.Unlock()
 		return err
@@ -836,6 +849,7 @@ func (c *Client) shutdown(err error, sendBye bool) {
 func (c *Client) release() {
 	unmap := func() {
 		defer c.mu.Unlock()
+		c.released = true
 		c.unmapLocked()
 	}
 	if c.mu.TryLock() {
@@ -940,6 +954,10 @@ func (c *Client) animate() {
 		c.mu.Unlock()
 		c.frame()
 		c.mu.Lock()
+		if c.ended() {
+			c.mu.Unlock()
+			return
+		}
 		still := toolkit.TreeAnimating(root)
 		c.mu.Unlock()
 		if !still {
