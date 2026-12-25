@@ -125,8 +125,9 @@ func TestClientSchemeCallbackCanChangeTheTheme(t *testing.T) {
 	host.next() // the insets frame
 
 	sendScheme(t, host, byte(ColorSchemeLight))
-	whole(t, host, 100, 100) // SetTheme's
-	whole(t, host, 100, 100) // the change's own, after the callback
+	// One frame: the change's own, painted after the callback, serves the
+	// repaint SetTheme asked for too.
+	whole(t, host, 100, 100)
 	if got := <-seen; got != ColorSchemeLight {
 		t.Fatalf("callback saw %v, want light", got)
 	}
