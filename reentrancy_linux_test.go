@@ -30,6 +30,7 @@ type hookRoot struct {
 	onDraw  func(n int32)
 	onEvent func()
 	onTick  func()
+	asked   atomic.Int32 // times asked whether it is animating
 }
 
 func (r *hookRoot) Draw(painter.Painter, *toolkit.Theme) {
@@ -45,7 +46,10 @@ func (r *hookRoot) OnEvent(toolkit.Event) {
 	}
 }
 
-func (r *hookRoot) Animating() bool { return r.onTick != nil }
+func (r *hookRoot) Animating() bool {
+	r.asked.Add(1)
+	return r.onTick != nil
+}
 func (r *hookRoot) Tick(float64) {
 	if r.onTick != nil {
 		r.onTick()
@@ -481,8 +485,8 @@ func TestNoWidgetCodeAfterTheSessionEnds(t *testing.T) {
 	if c.animating || c.a11y != nil {
 		t.Errorf("animating = %v, a11y = %v after the end", c.animating, c.a11y)
 	}
-	if d, e, k := root.draws.Load(), events.Load(), ticks.Load(); d+e+k != 0 {
-		t.Errorf("after the end: %d draws, %d events, %d ticks", d, e, k)
+	if d, e, k, a := root.draws.Load(), events.Load(), ticks.Load(), root.asked.Load(); d+e+k+a != 0 {
+		t.Errorf("after the end: %d draws, %d events, %d ticks, asked %d times whether animating", d, e, k, a)
 	}
 }
 
