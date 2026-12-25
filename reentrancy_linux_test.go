@@ -252,6 +252,29 @@ func unmapped(t *testing.T, c *Client) {
 	}
 }
 
+// With no widget running, Close does not leave the unmap for later.
+func TestCloseUnmapsBeforeReturning(t *testing.T) {
+	_, c := bringUp(t)
+	// The pump answered bringUp's last message; wait for it to let go of mu.
+	c.mu.Lock()
+	c.mu.Unlock()
+	var released atomic.Bool
+	real := unmapBuffer
+	// Slow, so that an unmap left to another goroutine cannot finish in time.
+	unmapBuffer = func(b []byte) error {
+		time.Sleep(quiet)
+		err := real(b)
+		released.Store(true)
+		return err
+	}
+	defer func() { unmapBuffer = real }()
+	_ = c.Close()
+	if !released.Load() {
+		t.Error("Close returned with the framebuffer still mapped")
+	}
+	unmapped(t, c) // whoever unmaps is done with unmapBuffer before it is restored
+}
+
 // Close from a widget returns, ends Run, and the mapping is released once the
 // widget has returned, not under its feet.
 func TestCloseFromAWidget(t *testing.T) {
