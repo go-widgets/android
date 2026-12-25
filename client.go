@@ -51,7 +51,18 @@ type Client struct {
 	conn net.Conn
 	br   *bufio.Reader
 
-	mu sync.Mutex // guards the client's own state: the mapping, the tree, the insets
+	// mu serialises everything that runs widget code (Draw, OnEvent, Tick), and
+	// guards the mapping that code paints into. A widget runs with it held, so
+	// no public method may wait for it: see smu.
+	mu sync.Mutex
+	// smu guards what the public methods read and write: title, theme, geometry,
+	// insets, fullBled, stale and onScheme. It is never held while calling out,
+	// and is taken after mu when both are.
+	smu sync.Mutex
+	// pending records a repaint asked for and not yet painted; kick wakes the
+	// goroutine that serves it.
+	pending atomic.Bool
+	kick    chan struct{}
 	// wmu guards WRITES TO THE SOCKET, and nothing else. It has to be its own
 	// lock: a write blocks when the host is slower than the frames being posted
 	// — an animation posts 60 a second — and holding the state lock across that
@@ -69,12 +80,12 @@ type Client struct {
 	// loop deterministically instead of waiting on a real one.
 	now      func() time.Time
 	after    func(time.Duration) <-chan time.Time
-	fullBled bool // lay the root out edge to edge, ignoring the insets
+	painted  time.Time // when the last frame started
+	fullBled bool      // lay the root out edge to edge, ignoring the insets
 	// scheme is the last ColorScheme the host announced. It is atomic, not under
-	// mu, so an application may read it every frame, including from Draw, which
-	// runs with mu held.
+	// a lock, so an application may read it every frame.
 	scheme   atomic.Uint32
-	onScheme func(ColorScheme) // told of each change, without mu held
+	onScheme func(ColorScheme) // told of each change, with no lock held
 	// stale makes the next paint a whole one, even for an incremental root:
 	// what changed (the theme, or what the app derives from the scheme) is not
 	// something such a root knows to damage.
@@ -130,11 +141,13 @@ func Dial(title string, theme *toolkit.Theme) (*Client, error) {
 		br:         bufio.NewReader(conn),
 		configured: make(chan struct{}),
 		done:       make(chan struct{}),
+		kick:       make(chan struct{}, 1),
 		shareFD:    -1,
 		now:        time.Now,
 		after:      time.After,
 	}
 	go c.pump()
+	go c.serveRepaints()
 	select {
 	case <-c.configured:
 	case <-c.done:
@@ -146,6 +159,9 @@ func Dial(title string, theme *toolkit.Theme) (*Client, error) {
 // Run binds root, paints the seed frame and blocks while host messages drive
 // the widget tree, until the host closes the surface (or Close ends it). It is
 // the Android analogue of the X11 and Wayland event loops.
+//
+// When it returns, the framebuffer is unmapped and no widget code is running or
+// will run again.
 func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Lock()
 	c.root = root
@@ -153,13 +169,29 @@ func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Unlock()
 	c.frame()
 	<-c.done
+	// done may be closed while a widget is still running: see release. Waiting
+	// for mu waits for it, and what takes mu later finds the session ended.
+	c.mu.Lock()
+	c.unmapLocked()
+	c.mu.Unlock()
 	return c.runErr
+}
+
+// ended reports whether the session is over. Read under mu, a false answer means
+// that Run cannot return before mu is released.
+func (c *Client) ended() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Size returns the current surface size in physical pixels.
 func (c *Client) Size() (int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.smu.Lock()
+	defer c.smu.Unlock()
 	return c.w, c.h
 }
 
@@ -167,8 +199,8 @@ func (c *Client) Size() (int, int) {
 // Android's DisplayMetrics (a 3x panel is 300). It is this back-end's spelling
 // of the backing-scale factor.
 func (c *Client) Density() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.smu.Lock()
+	defer c.smu.Unlock()
 	return c.density
 }
 
@@ -176,8 +208,8 @@ func (c *Client) Density() int {
 // status and navigation bars, a display cutout, the soft keyboard. By default
 // the widget tree is laid out inside what they leave; see [Client.SetFullBleed].
 func (c *Client) Insets() Insets {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.smu.Lock()
+	defer c.smu.Unlock()
 	return c.insets
 }
 
@@ -199,37 +231,40 @@ func (c *Client) ColorScheme() ColorScheme { return ColorScheme(c.scheme.Load())
 // must not block, since no host message is read until it returns. The whole
 // surface is repainted after fn returns.
 func (c *Client) OnColorSchemeChange(fn func(ColorScheme)) {
-	c.mu.Lock()
+	c.smu.Lock()
 	c.onScheme = fn
-	c.mu.Unlock()
+	c.smu.Unlock()
 }
 
 // SetTheme replaces the theme given to [Dial] (nil means the default) and
-// repaints the whole surface, margins included. Like [Client.Repaint] it must
-// not be called from inside the tree's Draw or OnEvent, which run with the
-// Client's lock held.
+// asks for a repaint of the whole surface, margins included, as
+// [Client.Repaint] does. It may be called from anywhere, the tree's Draw and
+// OnEvent included.
 func (c *Client) SetTheme(theme *toolkit.Theme) {
 	if theme == nil {
 		theme = toolkit.DefaultDark()
 	}
-	c.mu.Lock()
+	c.smu.Lock()
 	c.theme = theme
 	c.stale = true
-	c.mu.Unlock()
-	c.frame()
+	c.smu.Unlock()
+	c.Repaint()
 }
 
 // SetFullBleed lays the widget tree out over the WHOLE surface, insets and
 // all. It is for a root that means to reach under the system bars — a photo, a
 // map, a video — and is then responsible for keeping anything readable out of
 // the area [Client.Insets] reports.
+//
+// A change asks for a repaint as [Client.Repaint] does: it is not painted before
+// SetFullBleed returns.
 func (c *Client) SetFullBleed(on bool) {
-	c.mu.Lock()
+	c.smu.Lock()
 	changed := c.fullBled != on
 	c.fullBled = on
-	c.mu.Unlock()
+	c.smu.Unlock()
 	if changed {
-		c.frame()
+		c.Repaint()
 	}
 }
 
@@ -240,14 +275,74 @@ func (c *Client) String() string {
 }
 
 // Close ends the session: it tells the host the application is going away,
-// unmaps the framebuffer and ends Run. Idempotent.
+// unmaps the framebuffer and ends Run. Idempotent. It may be called from the
+// tree's Draw or OnEvent; the framebuffer is then unmapped once they return.
 func (c *Client) Close() error {
 	c.shutdown(nil, true)
 	return nil
 }
 
 // Repaint asks for a repaint from ANY goroutine, satisfying window.Repainter.
-func (c *Client) Repaint() { c.frame() }
+//
+// It does not paint: it returns at once, so it may be called from the tree's
+// Draw or OnEvent. The frame starts a few milliseconds later, or one frame
+// interval after the previous frame started if that is later. Requests made
+// before it starts are served by it together; one made while it is being painted
+// gets a later frame. While something is animating, the animation's next frame
+// serves the request. While the Activity is paused, the frame painted on resume
+// does.
+func (c *Client) Repaint() {
+	c.pending.Store(true)
+	select {
+	case c.kick <- struct{}{}:
+	default: // a wake-up is already queued, and it will see pending
+	}
+}
+
+// coalesceDelay is the least wait before a requested repaint: it lets a burst
+// share one frame, and lets a paint already on its way serve the request.
+const coalesceDelay = frameInterval / 4
+
+// serveRepaints paints what [Client.Repaint] asked for, until the session ends.
+func (c *Client) serveRepaints() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-c.kick:
+		}
+		wait, after := c.untilDue()
+		wait = max(wait, coalesceDelay)
+		for {
+			select {
+			case <-c.done:
+				return
+			case <-after(wait):
+			}
+			// Another paint may have served the request while we waited.
+			if !c.pending.Load() {
+				break
+			}
+			// Or one may have started and left a later request behind it.
+			if wait, after = c.untilDue(); wait <= 0 {
+				c.frame()
+				break
+			}
+		}
+	}
+}
+
+// untilDue is how long a requested repaint still has to wait, one interval from
+// the start of the previous frame, along with the clock to wait on. While the
+// animation loop runs, its frames serve the requests, so none is ever due.
+func (c *Client) untilDue() (time.Duration, func(time.Duration) <-chan time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.animating {
+		return frameInterval, c.after
+	}
+	return frameInterval - c.now().Sub(c.painted), c.after
+}
 
 // pump reads host messages until the stream ends, dispatching each one. It is
 // the only reader of the connection.
@@ -302,10 +397,10 @@ func (c *Client) dispatch(typ uint8, body []byte) bool {
 			c.shutdown(err, false)
 			return false
 		}
-		c.mu.Lock()
+		c.smu.Lock()
 		changed := c.insets != ins
 		c.insets = ins
-		c.mu.Unlock()
+		c.smu.Unlock()
 		if changed {
 			c.frame()
 		}
@@ -363,15 +458,15 @@ func (c *Client) dispatch(typ uint8, body []byte) bool {
 // callback, so that a paint from another goroutine while it runs cannot use up
 // the whole repaint its changes need.
 func (c *Client) schemeChanged(s ColorScheme) {
-	c.mu.Lock()
+	c.smu.Lock()
 	fn := c.onScheme
-	c.mu.Unlock()
+	c.smu.Unlock()
 	if fn != nil {
 		fn(s)
 	}
-	c.mu.Lock()
+	c.smu.Lock()
 	c.stale = true
-	c.mu.Unlock()
+	c.smu.Unlock()
 	c.frame()
 }
 
@@ -428,6 +523,10 @@ func (c *Client) deliver(evs []toolkit.Event) {
 	// serialised on c.mu — the same lock the paint holds — so a tick can never
 	// land in the middle of an event.
 	c.mu.Lock()
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	for _, ev := range evs {
 		if hasPosition(ev.Kind) {
 			ev.X -= origin.X
@@ -443,6 +542,8 @@ func (c *Client) deliver(evs []toolkit.Event) {
 // layoutOriginLocked is where the root is laid out: the safe-area origin, or
 // (0,0) for a full-bleed root. The caller holds c.mu.
 func (c *Client) layoutOriginLocked() Rect {
+	c.smu.Lock()
+	defer c.smu.Unlock()
 	if c.fullBled {
 		return Rect{}
 	}
@@ -564,7 +665,9 @@ func (c *Client) remapLocked(cfg Config) error {
 	if shared {
 		c.shareFD = int(f.Fd())
 	}
+	c.smu.Lock()
 	c.w, c.h, c.density = cfg.W, cfg.H, cfg.Density
+	c.smu.Unlock()
 	return nil
 }
 
@@ -590,7 +693,19 @@ func (c *Client) frame() {
 		c.mu.Unlock()
 		return
 	}
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
+	c.painted = c.now()
+	// Cleared before the state below is read, so that a request made from here
+	// on, including by the Draw this calls, is served by a later frame.
+	c.pending.Store(false)
+	c.smu.Lock()
 	w, h := c.w, c.h
+	theme, insets, fullBled, stale := c.theme, c.insets, c.fullBled, c.stale
+	c.stale = false
+	c.smu.Unlock()
 	p := painter.NewPixelPainter(c.buf, w, h)
 	full := toolkit.Rect{X: 0, Y: 0, W: w, H: h}
 	// The tree is laid out inside the area the system is NOT drawing over, so
@@ -599,20 +714,19 @@ func (c *Client) frame() {
 	// theme background, so the bars sit on the app's own colour rather than on
 	// whatever the previous frame left there.
 	area := full
-	if !c.fullBled {
-		a := c.insets.Apply(w, h)
+	if !fullBled {
+		a := insets.Apply(w, h)
 		area = toolkit.Rect{X: a.X, Y: a.Y, W: a.W, H: a.H}
 	}
 	var rects []toolkit.Rect
-	whole := c.dmg == nil || c.stale
-	c.stale = false
+	whole := c.dmg == nil || stale
 	if !whole {
 		c.root.SetBounds(area)
-		rects = c.dmg.RenderDamaged(p, c.theme)
+		rects = c.dmg.RenderDamaged(p, theme)
 	} else {
-		p.FillRect(full, c.theme.Background)
+		p.FillRect(full, theme.Background)
 		c.root.SetBounds(area)
-		c.root.Draw(p, c.theme)
+		c.root.Draw(p, theme)
 		rects = []toolkit.Rect{full}
 	}
 	c.mu.Unlock()
@@ -630,6 +744,10 @@ func (c *Client) frame() {
 // asking for the tree is rare, a frame is not.
 func (c *Client) sendA11yTree() {
 	c.mu.Lock()
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	els := A11yElements(c.root)
 	c.a11y = els
 	c.mu.Unlock()
@@ -691,9 +809,9 @@ func (c *Client) sendFD(typ uint8, body []byte, fd int) error {
 
 // SetTitle updates the host's window title.
 func (c *Client) SetTitle(title string) {
-	c.mu.Lock()
+	c.smu.Lock()
 	c.title = title
-	c.mu.Unlock()
+	c.smu.Unlock()
 	_ = c.send(MsgTitle, []byte(title))
 }
 
@@ -706,12 +824,28 @@ func (c *Client) shutdown(err error, sendBye bool) {
 		if sendBye {
 			_ = c.send(MsgBye, nil)
 		}
-		c.mu.Lock()
-		c.unmapLocked()
-		c.mu.Unlock()
+		c.release()
 		_ = c.conn.Close()
 		close(c.done)
 	})
+}
+
+// release unmaps the framebuffer. When mu is held, by a paint or by the very
+// widget that is closing the Client, it must not wait: the unmap is left to a
+// goroutine that runs once mu is free.
+func (c *Client) release() {
+	unmap := func() {
+		defer c.mu.Unlock()
+		c.unmapLocked()
+	}
+	if c.mu.TryLock() {
+		unmap()
+		return
+	}
+	go func() {
+		c.mu.Lock()
+		unmap()
+	}()
 }
 
 // SetSoftKeyboard asks the host to show or hide the on-screen keyboard.
@@ -757,6 +891,10 @@ func (c *Client) startAnimating() {
 		c.mu.Unlock()
 		return
 	}
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	if !toolkit.TreeAnimating(root) {
 		c.mu.Unlock()
 		return
@@ -794,6 +932,10 @@ func (c *Client) animate() {
 		// refuses to start without it — so it cannot become nil here.
 		c.mu.Lock()
 		root := c.root
+		if c.ended() {
+			c.mu.Unlock()
+			return
+		}
 		toolkit.TickTree(root, dt)
 		c.mu.Unlock()
 		c.frame()

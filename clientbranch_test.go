@@ -895,7 +895,16 @@ func TestClientDrivesAnimationsUntilTheyStop(t *testing.T) {
 	// And the loop stops on its own: nothing is animating, so a further
 	// firing must not post anything. Prove it by asking for a repaint and
 	// seeing exactly one frame — the one we asked for.
+	for running := true; running; time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		running = c.animating
+		c.mu.Unlock()
+	}
+	clock.Lock()
+	clock.now = clock.now.Add(frameInterval) // the requested frame is due
+	clock.Unlock()
 	c.Repaint()
+	fired <- time.Time{} // the wait a requested repaint makes on the same clock
 	if typ, _ := host.next(); typ != MsgFrame {
 		t.Fatalf("Repaint posted %#x, want MsgFrame", typ)
 	}

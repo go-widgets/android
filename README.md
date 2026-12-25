@@ -135,8 +135,21 @@ apply(c.ColorScheme())       // the value at registration is not replayed
 The callback runs on the goroutine that reads the host and delivers input, with
 no lock held. It may call `SetTheme`, `Repaint` and `Close`, but must not touch
 the widget tree, which the animation loop may be ticking. It may run before `Run`
-and must not block. `SetTheme` must not be called from a widget's `Draw` or
-`OnEvent`, which run with the client locked.
+and must not block.
+
+### Calling the client from a widget
+
+A widget's `Draw`, `OnEvent` and `Tick` may call any `Client` method but `Run`.
+`Repaint`, `SetTheme` and `SetFullBleed` do not paint before they return: they
+ask for a frame, which starts no sooner than 1/60 s after the previous one
+started (a few milliseconds later if the client was idle). Requests made before
+it starts share it; one made while it is being painted gets a later one, so a
+`Draw` that always asks runs again instead of recursing, at most about 60 times
+a second when nothing else paints. Input paints its own frames on top. While
+animating, a request adds no frame: the animation's next one serves it.
+
+`Run` returns only once no widget code is running; none starts afterwards from
+the client's own painting, input or animation.
 
 The manifest lists `uiMode` in `configChanges`: without it Android recreates
 the Activity on a switch, which ends the Go process and loses the widget tree.
