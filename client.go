@@ -80,7 +80,8 @@ type Client struct {
 	// loop deterministically instead of waiting on a real one.
 	now      func() time.Time
 	after    func(time.Duration) <-chan time.Time
-	fullBled bool // lay the root out edge to edge, ignoring the insets
+	painted  time.Time // when the last frame started
+	fullBled bool      // lay the root out edge to edge, ignoring the insets
 	// scheme is the last ColorScheme the host announced. It is atomic, not under
 	// a lock, so an application may read it every frame.
 	scheme   atomic.Uint32
@@ -158,6 +159,9 @@ func Dial(title string, theme *toolkit.Theme) (*Client, error) {
 // Run binds root, paints the seed frame and blocks while host messages drive
 // the widget tree, until the host closes the surface (or Close ends it). It is
 // the Android analogue of the X11 and Wayland event loops.
+//
+// When it returns, the framebuffer is unmapped and no widget code is running or
+// will run again.
 func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Lock()
 	c.root = root
@@ -165,7 +169,23 @@ func (c *Client) Run(root toolkit.Widget) error {
 	c.mu.Unlock()
 	c.frame()
 	<-c.done
+	// done may be closed while a widget is still running: see release. Waiting
+	// for mu waits for it, and what takes mu later finds the session ended.
+	c.mu.Lock()
+	c.unmapLocked()
+	c.mu.Unlock()
 	return c.runErr
+}
+
+// ended reports whether the session is over. Read under mu, a false answer means
+// that Run cannot return before mu is released.
+func (c *Client) ended() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Size returns the current surface size in physical pixels.
@@ -235,6 +255,9 @@ func (c *Client) SetTheme(theme *toolkit.Theme) {
 // all. It is for a root that means to reach under the system bars — a photo, a
 // map, a video — and is then responsible for keeping anything readable out of
 // the area [Client.Insets] reports.
+//
+// A change asks for a repaint as [Client.Repaint] does: it is not painted before
+// SetFullBleed returns.
 func (c *Client) SetFullBleed(on bool) {
 	c.smu.Lock()
 	changed := c.fullBled != on
@@ -261,12 +284,13 @@ func (c *Client) Close() error {
 
 // Repaint asks for a repaint from ANY goroutine, satisfying window.Repainter.
 //
-// It does not paint: it returns at once, and the frame follows about one frame
-// interval later, so it may be called from the tree's Draw or OnEvent. Requests
-// made before that frame starts are served by it together; one made while it is
-// being painted gets a later frame. A Draw that always asks is therefore painted
-// once per interval. While the Activity is paused the request is served by the
-// frame painted on resume.
+// It does not paint: it returns at once, so it may be called from the tree's
+// Draw or OnEvent. The frame starts a few milliseconds later, or one frame
+// interval after the previous frame started if that is later. Requests made
+// before it starts are served by it together; one made while it is being painted
+// gets a later frame. While something is animating, the animation's next frame
+// serves the request. While the Activity is paused, the frame painted on resume
+// does.
 func (c *Client) Repaint() {
 	c.pending.Store(true)
 	select {
@@ -275,8 +299,11 @@ func (c *Client) Repaint() {
 	}
 }
 
+// coalesceDelay is the least wait before a requested repaint: it lets a burst
+// share one frame, and lets a paint already on its way serve the request.
+const coalesceDelay = frameInterval / 4
+
 // serveRepaints paints what [Client.Repaint] asked for, until the session ends.
-// The wait before each paint coalesces a burst and bounds the rate.
 func (c *Client) serveRepaints() {
 	for {
 		select {
@@ -284,16 +311,37 @@ func (c *Client) serveRepaints() {
 			return
 		case <-c.kick:
 		}
-		select {
-		case <-c.done:
-			return
-		case <-time.After(frameInterval):
-		}
-		// Another paint may have served the request while we waited.
-		if c.pending.Load() {
-			c.frame()
+		wait, after := c.untilDue()
+		wait = max(wait, coalesceDelay)
+		for {
+			select {
+			case <-c.done:
+				return
+			case <-after(wait):
+			}
+			// Another paint may have served the request while we waited.
+			if !c.pending.Load() {
+				break
+			}
+			// Or one may have started and left a later request behind it.
+			if wait, after = c.untilDue(); wait <= 0 {
+				c.frame()
+				break
+			}
 		}
 	}
+}
+
+// untilDue is how long a requested repaint still has to wait, one interval from
+// the start of the previous frame, along with the clock to wait on. While the
+// animation loop runs, its frames serve the requests, so none is ever due.
+func (c *Client) untilDue() (time.Duration, func(time.Duration) <-chan time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.animating {
+		return frameInterval, c.after
+	}
+	return frameInterval - c.now().Sub(c.painted), c.after
 }
 
 // pump reads host messages until the stream ends, dispatching each one. It is
@@ -475,6 +523,10 @@ func (c *Client) deliver(evs []toolkit.Event) {
 	// serialised on c.mu — the same lock the paint holds — so a tick can never
 	// land in the middle of an event.
 	c.mu.Lock()
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	for _, ev := range evs {
 		if hasPosition(ev.Kind) {
 			ev.X -= origin.X
@@ -641,6 +693,11 @@ func (c *Client) frame() {
 		c.mu.Unlock()
 		return
 	}
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
+	c.painted = c.now()
 	// Cleared before the state below is read, so that a request made from here
 	// on, including by the Draw this calls, is served by a later frame.
 	c.pending.Store(false)
@@ -687,6 +744,10 @@ func (c *Client) frame() {
 // asking for the tree is rare, a frame is not.
 func (c *Client) sendA11yTree() {
 	c.mu.Lock()
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	els := A11yElements(c.root)
 	c.a11y = els
 	c.mu.Unlock()
@@ -830,6 +891,10 @@ func (c *Client) startAnimating() {
 		c.mu.Unlock()
 		return
 	}
+	if c.ended() {
+		c.mu.Unlock()
+		return
+	}
 	if !toolkit.TreeAnimating(root) {
 		c.mu.Unlock()
 		return
@@ -867,6 +932,10 @@ func (c *Client) animate() {
 		// refuses to start without it — so it cannot become nil here.
 		c.mu.Lock()
 		root := c.root
+		if c.ended() {
+			c.mu.Unlock()
+			return
+		}
 		toolkit.TickTree(root, dt)
 		c.mu.Unlock()
 		c.frame()

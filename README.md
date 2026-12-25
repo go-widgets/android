@@ -141,10 +141,15 @@ and must not block.
 
 A widget's `Draw`, `OnEvent` and `Tick` may call any `Client` method but `Run`.
 `Repaint`, `SetTheme` and `SetFullBleed` do not paint before they return: they
-ask for a frame, which follows about 1/60 s later. Requests made before it
-starts share it; one made while it is being painted gets a later one, so a
-`Draw` that always asks runs at most about 60 times a second instead of
-recursing.
+ask for a frame, which starts no sooner than 1/60 s after the previous one
+started (a few milliseconds later if the client was idle). Requests made before
+it starts share it; one made while it is being painted gets a later one, so a
+`Draw` that always asks runs again instead of recursing, at most about 60 times
+a second when nothing else paints. Input paints its own frames on top. While
+animating, a request adds no frame: the animation's next one serves it.
+
+`Run` returns only once no widget code is running; none starts afterwards from
+the client's own painting, input or animation.
 
 The manifest lists `uiMode` in `configChanges`: without it Android recreates
 the Activity on a switch, which ends the Go process and loses the widget tree.

@@ -395,10 +395,217 @@ func TestConcurrentRepaintAcrossTheLifecycle(t *testing.T) {
 	wg.Wait()
 }
 
+// Close from another goroutine does not let Run return under a Draw's feet, and
+// nothing is drawn once it has.
+func TestRunWaitsForTheDrawInProgress(t *testing.T) {
+	_, c := bringUp(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var drawing atomic.Int32
+	root := &hookRoot{}
+	root.onDraw = func(n int32) {
+		drawing.Add(1)
+		defer drawing.Add(-1)
+		if n == 2 {
+			close(entered)
+			<-release
+		}
+	}
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = c.Run(root)
+	}()
+	drawn(t, root, 1)
+	c.Repaint()
+	within(t, entered, "the second Draw")
+	// A second paint, queued behind the one in progress.
+	queued := make(chan struct{})
+	go func() {
+		defer close(queued)
+		c.frame()
+	}()
+	_ = c.Close()
+	select {
+	case <-ran:
+		t.Error("Run returned while Draw was running")
+	case <-time.After(quiet):
+	}
+	close(release)
+	within(t, ran, "Run after Close")
+	if n := drawing.Load(); n != 0 {
+		t.Errorf("%d Draw still running after Run", n)
+	}
+	c.mu.Lock()
+	if c.buf != nil {
+		t.Error("still mapped after Run")
+	}
+	c.mu.Unlock()
+	within(t, queued, "the queued paint")
+	c.frame()
+	if n := root.draws.Load(); n != 2 {
+		t.Errorf("drawn %d times, want 2", n)
+	}
+}
+
+// Once the session has ended no widget code is started, mapped or not.
+func TestNoWidgetCodeAfterTheSessionEnds(t *testing.T) {
+	_, c := bringUp(t)
+	var events, ticks atomic.Int32
+	root := &hookRoot{
+		onEvent: func() { events.Add(1) },
+		onTick:  func() { ticks.Add(1) },
+	}
+	fired := make(chan time.Time)
+	close(fired) // every wait is over at once
+	c.mu.Lock()
+	c.root = root
+	c.after = func(time.Duration) <-chan time.Time { return fired }
+	c.mu.Unlock()
+	// Ended, but with the mapping still there, as while release is waiting.
+	c.closeOnce.Do(func() { close(c.done) })
+	defer func() {
+		c.release()
+		_ = c.conn.Close()
+	}()
+
+	c.frame()
+	c.deliver([]toolkit.Event{{Kind: toolkit.EventClick}})
+	c.sendA11yTree()
+	c.startAnimating()
+	// animate may see done or the timer first; try until both have been.
+	for range 100 {
+		c.animate()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.animating || c.a11y != nil {
+		t.Errorf("animating = %v, a11y = %v after the end", c.animating, c.a11y)
+	}
+	if d, e, k := root.draws.Load(), events.Load(), ticks.Load(); d+e+k != 0 {
+		t.Errorf("after the end: %d draws, %d events, %d ticks", d, e, k)
+	}
+}
+
+// fakeClock stands in for the client's: time moves only when the test says so,
+// and every wait asked of it is handed to the test.
+type fakeClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	waits chan time.Duration
+	fire  chan time.Time
+}
+
+func newFakeClock(c *Client) *fakeClock {
+	k := &fakeClock{
+		now:   time.Unix(1000, 0),
+		waits: make(chan time.Duration, 8),
+		fire:  make(chan time.Time),
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = func() time.Time {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return k.now
+	}
+	c.after = func(d time.Duration) <-chan time.Time {
+		k.waits <- d
+		return k.fire
+	}
+	return k
+}
+
+func (k *fakeClock) advance(d time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.now = k.now.Add(d)
+}
+
+// wants fails unless the next wait asked for is d.
+func (k *fakeClock) wants(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case got := <-k.waits:
+		if got != d {
+			t.Fatalf("waiting %v, want %v", got, d)
+		}
+	case <-time.After(testDeadline):
+		t.Fatalf("no wait asked of the clock, want %v", d)
+	}
+}
+
+// pass lets d go by and ends the wait in progress.
+func (k *fakeClock) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	k.advance(d)
+	select {
+	case k.fire <- time.Time{}:
+	case <-time.After(testDeadline):
+		t.Fatal("nothing is waiting")
+	}
+}
+
+// The interval runs from the START of the previous frame, so what Draw takes is
+// not added to it.
+func TestRepaintIntervalCountsFromTheFrameStart(t *testing.T) {
+	_, c := bringUp(t)
+	k := newFakeClock(c)
+	const slow = 10 * time.Millisecond
+	root := &hookRoot{onDraw: func(int32) { k.advance(slow) }}
+	go func() { _ = c.Run(root) }()
+	drawn(t, root, 1)
+
+	c.Repaint()
+	k.wants(t, frameInterval-slow)
+	k.pass(t, frameInterval-slow)
+	drawn(t, root, 2)
+
+	// Long after the last frame, only the coalescing delay is left.
+	k.advance(time.Second)
+	c.Repaint()
+	k.wants(t, coalesceDelay)
+
+	// Another frame starting meanwhile pushes a later request back.
+	c.frame()
+	c.Repaint()
+	k.pass(t, 0)
+	k.wants(t, frameInterval-slow)
+	k.pass(t, frameInterval-slow)
+	drawn(t, root, 4)
+}
+
+// While the animation loop runs, its frames serve the requests: none is added.
+func TestRepaintAddsNoFrameWhileAnimating(t *testing.T) {
+	_, c := bringUp(t)
+	k := newFakeClock(c)
+	root := &hookRoot{}
+	go func() { _ = c.Run(root) }()
+	drawn(t, root, 1)
+	animating := func(on bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.animating = on
+	}
+
+	animating(true)
+	k.advance(time.Second)
+	c.Repaint()
+	k.wants(t, frameInterval)
+	k.pass(t, frameInterval)
+	k.wants(t, frameInterval)
+	if n := root.draws.Load(); n != 1 {
+		t.Fatalf("drawn %d times while animating, want 1", n)
+	}
+	// The loop ends without having served it: the painter still does.
+	animating(false)
+	k.pass(t, frameInterval)
+	drawn(t, root, 2)
+}
+
 // The painter stops when the session ends, even between a request and its frame.
 func TestPainterStopsWithARequestOutstanding(t *testing.T) {
 	// Unbuffered, so the send returns once the painter holds the request.
-	c := &Client{done: make(chan struct{}), kick: make(chan struct{})}
+	c := &Client{done: make(chan struct{}), kick: make(chan struct{}), now: time.Now, after: time.After}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
