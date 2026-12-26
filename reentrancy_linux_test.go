@@ -11,6 +11,8 @@
 package android
 
 import (
+	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,12 +77,6 @@ func bringUp(t *testing.T) (*fakeHost, *Client) {
 		within(t, closed, "Close at the end of the test")
 	})
 	host.next() // ready
-	// The answer proves the pump is past the opening Config, whose own paint
-	// would otherwise race with Run's.
-	if err := WriteMessage(host.conn, MsgA11yRequest, nil); err != nil {
-		t.Fatalf("sending: %v", err)
-	}
-	host.next()
 	go func() {
 		for {
 			if _, _, err := ReadMessage(host.br); err != nil {
@@ -618,4 +614,124 @@ func TestPainterStopsWithARequestOutstanding(t *testing.T) {
 	c.kick <- struct{}{}
 	close(c.done)
 	within(t, stopped, "the painter")
+}
+
+// A frame of the animation that ends the session is its last widget call: the
+// tree is not asked afterwards whether it still animates.
+func TestNoAnimatingAskedAfterTheSessionEnds(t *testing.T) {
+	_, c := bringUp(t)
+	k := newFakeClock(c)
+	var ticked atomic.Bool
+	var askedAtClose atomic.Int32
+	root := &hookRoot{onTick: func() { ticked.Store(true) }}
+	root.onDraw = func(int32) {
+		if ticked.Load() {
+			askedAtClose.Store(root.asked.Load())
+			_ = c.Close()
+		}
+	}
+	ran := make(chan struct{})
+	go func() { defer close(ran); _ = c.Run(root) }()
+	drawn(t, root, 1)
+	c.startAnimating()
+	k.wants(t, frameInterval)
+	k.pass(t, frameInterval)
+	within(t, ran, "Run after Close from the animation's frame")
+
+	end := time.Now().Add(testDeadline)
+	for running := true; running; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the animation loop never stopped")
+		}
+		c.mu.Lock()
+		running = c.animating
+		c.mu.Unlock()
+	}
+	if got, want := root.asked.Load(), askedAtClose.Load(); want == 0 || got != want {
+		t.Fatalf("asked whether it animates %d times, want the %d made before Close", got, want)
+	}
+}
+
+// closingConn runs onClose while the Client closes its connection: after the
+// framebuffer is released, before the session is marked done.
+type closingConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (k closingConn) Close() error {
+	k.onClose()
+	return k.Conn.Close()
+}
+
+// The opening Config paints before it lets Dial return, so that no paint of its
+// own is left to follow Run and post a second seed frame.
+func TestOpeningConfigPaintsBeforeDialReturns(t *testing.T) {
+	host, c := dialConfigured(t, 64, 64)
+	// Collected, the host's end would be closed under the client.
+	defer runtime.KeepAlive(host)
+	// An answer shows the pump is out of the opening Config, configOnce
+	// included, and the host then sends nothing more.
+	if err := WriteMessage(host.conn, MsgA11yRequest, nil); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+	host.next()
+	// Back to before the opening Config, with a root for its paint to show on.
+	root := &hookRoot{}
+	returned := false
+	root.onDraw = func(int32) {
+		select {
+		case <-c.configured:
+			returned = true
+		default:
+		}
+	}
+	c.mu.Lock()
+	c.root = root
+	c.mu.Unlock()
+	c.configured = make(chan struct{})
+	c.configOnce = sync.Once{}
+
+	if err := c.reconfigure(Config{W: 64, H: 64, Density: 160}); err != nil {
+		t.Fatalf("reconfigure: %v", err)
+	}
+	if n := root.draws.Load(); n != 1 || returned {
+		t.Fatalf("painted %d times, after Dial could return: %v", n, returned)
+	}
+	select {
+	case <-c.configured:
+	default:
+		t.Fatal("Dial would never return")
+	}
+}
+
+// A Config still in flight when the session ends maps no framebuffer, which
+// nothing would unmap.
+func TestConfigAfterCloseMapsNothing(t *testing.T) {
+	for name, during := range map[string]bool{"during": true, "after": false} {
+		t.Run(name, func(t *testing.T) {
+			// The pump is past the opening Config, so nothing holds mu when
+			// Close releases the framebuffer.
+			_, c := dialConfigured(t, 64, 64)
+			var err error
+			configure := func() {
+				err = c.reconfigure(Config{W: 32, H: 32, Density: 160})
+			}
+			if during {
+				c.wmu.Lock()
+				c.conn = closingConn{Conn: c.conn, onClose: configure}
+				c.wmu.Unlock()
+			}
+			_ = c.Close()
+			if !during {
+				configure()
+			}
+			c.mu.Lock()
+			mapped := c.buf != nil
+			c.mu.Unlock()
+			if mapped || err != nil {
+				t.Fatalf("mapped %v, error %v", mapped, err)
+			}
+		})
+	}
 }

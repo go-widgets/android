@@ -149,7 +149,10 @@ a second when nothing else paints. Input paints its own frames on top. While
 animating, a request adds no frame: the animation's next one serves it.
 
 `Run` returns only once no widget code is running; none starts afterwards from
-the client's own painting, input or animation.
+the client's own painting, input or animation. Since `Run` waits for it, a
+`Draw`, `OnEvent` or `Tick` that waits for `Run` to return deadlocks. The color
+scheme callback is not waited for: when another goroutine calls `Close`, it can
+still be running as `Run` returns.
 
 The manifest lists `uiMode` in `configChanges`: without it Android recreates
 the Activity on a switch, which ends the Go process and loses the widget tree.
