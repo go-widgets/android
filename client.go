@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -612,8 +613,10 @@ func (c *Client) reconfigure(cfg Config) error {
 // and reach full branch coverage without a real fault — the convention
 // go-widgets/window's internal/x11 already follows.
 var (
+	// openBuffer makes a new file next to path, to be renamed onto it once sized
+	// and mapped.
 	openBuffer = func(path string) (*os.File, error) {
-		return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		return os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	}
 	memfdCreate = unix.MemfdCreate
 	openMemfd   = func() (*os.File, error) {
@@ -633,9 +636,9 @@ var (
 
 // openSurfaceLocked opens the framebuffer to paint into: a memfd when the
 // kernel has memfd_create, whose descriptor is then handed to the host over the
-// socket, and otherwise the file the host named in cfg. It reports whether the
-// descriptor has to be shared: a file needs no sharing, the host already knows
-// its path. The caller holds c.mu.
+// socket, and otherwise a new file to publish at the path the host named in cfg.
+// It reports whether the descriptor has to be shared: a file needs no sharing,
+// the host already knows its path. The caller holds c.mu.
 func (c *Client) openSurfaceLocked(cfg Config, size int) (*os.File, bool, error) {
 	if f, err := openMemfd(); err == nil {
 		return f, true, nil
@@ -660,11 +663,21 @@ func (c *Client) openSurfaceLocked(cfg Config, size int) (*os.File, bool, error)
 // flash. Measured on a 1080x2400 surface: ~10.4 MB of Dirty against 128 kB at
 // rest, flushed to storage about half a minute later, for pixels that are pure
 // scratch.
+//
+// A buffer the host was told of is never resized: the host keeps it mapped until
+// it reads the next MsgReady, and reading past the end of a shrunk file raises
+// SIGBUS. Each mapping has its own memfd or file; in the fallback the new file is
+// renamed onto the path only once it is whole.
 func (c *Client) remapLocked(cfg Config) error {
 	size := 4 * cfg.W * cfg.H
 	f, shared, err := c.openSurfaceLocked(cfg, size)
 	if err != nil {
 		return err
+	}
+	if !shared {
+		// Once renamed onto the path this name is gone, and removing it does
+		// nothing; before that, a failure must not leave the file behind.
+		defer os.Remove(f.Name())
 	}
 	if err := truncateBuffer(f, size); err != nil {
 		f.Close()
@@ -674,6 +687,13 @@ func (c *Client) remapLocked(cfg Config) error {
 	if err != nil {
 		f.Close()
 		return fmt.Errorf("android: map framebuffer: %w", err)
+	}
+	if !shared {
+		if err := os.Rename(f.Name(), cfg.BufPath); err != nil {
+			_ = unmapBuffer(buf)
+			f.Close()
+			return fmt.Errorf("android: publish framebuffer: %w", err)
+		}
 	}
 	c.unmapLocked()
 	c.buf, c.file = buf, f
