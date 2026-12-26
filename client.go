@@ -674,25 +674,24 @@ func (c *Client) remapLocked(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	discard := func() {
-		f.Close()
-		if !shared {
-			_ = os.Remove(f.Name())
-		}
+	if !shared {
+		// Once renamed onto the path this name is gone, and removing it does
+		// nothing; before that, a failure must not leave the file behind.
+		defer os.Remove(f.Name())
 	}
 	if err := truncateBuffer(f, size); err != nil {
-		discard()
+		f.Close()
 		return fmt.Errorf("android: size framebuffer: %w", err)
 	}
 	buf, err := mapBuffer(f, size)
 	if err != nil {
-		discard()
+		f.Close()
 		return fmt.Errorf("android: map framebuffer: %w", err)
 	}
 	if !shared {
 		if err := os.Rename(f.Name(), cfg.BufPath); err != nil {
 			_ = unmapBuffer(buf)
-			discard()
+			f.Close()
 			return fmt.Errorf("android: publish framebuffer: %w", err)
 		}
 	}
