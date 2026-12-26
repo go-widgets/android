@@ -37,15 +37,6 @@ func dialConfigured(t *testing.T, w, h int) (*fakeHost, *Client) {
 	if typ, _ := host.next(); typ != MsgReady {
 		t.Fatalf("first message = %#x, want MsgReady", typ)
 	}
-	// Dial returns before the opening Config is painted, and that paint would
-	// otherwise race with Run's, adding a frame. The answer to a request sent
-	// now proves the pump is past it.
-	if err := WriteMessage(host.conn, MsgA11yRequest, nil); err != nil {
-		t.Fatalf("sending: %v", err)
-	}
-	if typ, _ := host.next(); typ != MsgA11yTree {
-		t.Fatalf("answer = %#x, want MsgA11yTree", typ)
-	}
 	return host, c
 }
 

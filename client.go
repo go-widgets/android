@@ -599,8 +599,11 @@ func (c *Client) reconfigure(cfg Config) error {
 	if err := c.sendFD(MsgReady, EncodeReady(w, h), fd); err != nil {
 		return err
 	}
-	c.configOnce.Do(func() { close(c.configured) })
+	// Painted before Dial is let go: the opening Config has no root to paint,
+	// and once Dial has returned, Run's seed frame would race with this one and
+	// the surface would be posted twice.
 	c.frame()
+	c.configOnce.Do(func() { close(c.configured) })
 	return nil
 }
 
